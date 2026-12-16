@@ -320,37 +320,68 @@ pub fn parse_fur_inner(data: &[u8], song: &mut FurSong) -> Result<()> {
     Ok(())
 }
 
+/// The Furnace standalone instrument magic: `"-Furnace instr.-"`.
+pub const FUI_MAGIC: &[u8; 16] = b"-Furnace instr.-";
+
 /// Standalone `.fui` parser: legacy `-Furnace instr.-` header or modern
 /// FINS / FINB feature-based instrument.
 pub fn parse_fui(data: &[u8], base: usize) -> Result<crate::instrument::Instrument> {
     let mut r = Reader::new_at(data, base);
+    if data.len() >= 16 && &data[..16] == FUI_MAGIC {
+        r.seek(16)?;
+        let version = r.read_u16()?;
+        let _reserved = r.read_u16()?;
+        let inst_ptr = r.read_u32()? as usize;
+        r.seek(inst_ptr)?;
+        return parse_fui_block(&mut r, Some(version));
+    }
+
+    let version_override = if data.len() >= 18 && &data[..16] == FUR_MAGIC {
+        Some(song_version_of(data)?)
+    } else {
+        None
+    };
+    parse_fui_block(&mut r, version_override)
+}
+
+fn parse_fui_block(
+    r: &mut Reader<'_>,
+    version_override: Option<u16>,
+) -> Result<crate::instrument::Instrument> {
     let magic = r.read_array::<4>()?;
     match &magic {
         b"INST" => {
             let size = r.read_u32()? as usize;
-            let payload = r.read_bytes(size)?;
-            crate::instrument::parse_legacy_instrument(
-                payload,
-                r.abs_pos() - size,
-                song_version_of(data)?,
-            )
+            let payload_len = if size == 0 { r.remaining() } else { size };
+            let payload_abs = r.abs_pos();
+            let payload = r.read_bytes(payload_len)?;
+            let version = match version_override {
+                Some(v) => v,
+                None if payload.len() >= 2 => u16::from_le_bytes([payload[0], payload[1]]),
+                None => 260,
+            };
+            crate::instrument::parse_legacy_instrument(payload, payload_abs, version)
         }
         b"INS2" | b"IN2B" => {
             let size = r.read_u32()? as usize;
+            let payload_abs = r.abs_pos();
             let payload = r.read_bytes(size)?;
-            crate::instrument::parse_new_instrument_with_version(
-                payload,
-                r.abs_pos() - size,
-                song_version_of(data)?,
-            )
+            match version_override {
+                Some(v) => {
+                    crate::instrument::parse_new_instrument_with_version(payload, payload_abs, v)
+                }
+                None => crate::instrument::parse_new_instrument(payload, payload_abs),
+            }
         }
         b"FINS" | b"FINB" => {
+            let payload_abs = r.abs_pos();
             let payload = r.read_bytes(r.remaining())?;
-            crate::instrument::parse_new_instrument_with_version(
-                payload,
-                r.abs_pos() - payload.len(),
-                song_version_of(data)?,
-            )
+            match version_override {
+                Some(v) => {
+                    crate::instrument::parse_new_instrument_with_version(payload, payload_abs, v)
+                }
+                None => crate::instrument::parse_new_instrument(payload, payload_abs),
+            }
         }
         _ => Err(Error::invalid(
             r.abs_pos().saturating_sub(4),
@@ -676,6 +707,8 @@ fn parse_info_header(r: &mut Reader<'_>, song: &mut FurSong, full_data: &[u8]) -
 }
 
 fn parse_info_new(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> Result<()> {
+    song.subsongs.clear();
+    song.grooves.clear();
     r.read_u32()?; // block size, ignored
 
     // 8 strings
@@ -801,14 +834,27 @@ fn parse_info_new(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
     Ok(())
 }
 
+fn legacy_chip_channel_count(chip_id: u16) -> Option<u16> {
+    match chip_id {
+        0x02 => Some(10),
+        0x42 | 0x43 | 0x46 => Some(13),
+        0x08 | 0x09 => Some(13),
+        0x49 => Some(16),
+        0xa9 => Some(5),
+        _ => chip_channel_count(chip_id),
+    }
+}
+
 fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> Result<()> {
+    song.subsongs.clear();
+    song.grooves.clear();
     r.read_u32()?; // block size
 
     let _old_time_base = r.read_u8()?;
-    let _speed1 = r.read_u8()?;
-    let _speed2 = r.read_u8()?;
-    let _arp_len = r.read_u8()?;
-    let _hz = r.read_f32()?;
+    let speed1 = r.read_u8()?;
+    let speed2 = r.read_u8()?;
+    let arp_len = r.read_u8()?;
+    let hz = r.read_f32()?;
 
     let pat_len = r.read_i16()? as u16;
     let orders_len = r.read_i16()? as u16;
@@ -825,8 +871,8 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
         ));
     }
 
-    let _highlight_a = r.read_u8()?;
-    let _highlight_b = r.read_u8()?;
+    let highlight_a = r.read_u8()?;
+    let highlight_b = r.read_u8()?;
 
     let ins_len = r.read_i16()? as usize;
     let wave_len = r.read_i16()? as usize;
@@ -838,14 +884,14 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
     }
 
     // 32 legacy chip bytes
-    let mut tchans = 0u16;
+    let mut initial_tchans = 0u16;
     for _ in 0..DIV_MAX_CHIPS {
         let legacy_id = r.read_u8()?;
         if legacy_id != 0 {
             let modern_id = legacy_id as u16;
             let known = matches!(
                 legacy_id,
-                0x00 | 0x02 | 0x42 | 0x43 | 0x46 | 0x08 | 0x09 | 0x49
+                0x00 | 0x02 | 0x42 | 0x43 | 0x46 | 0x08 | 0x09 | 0x49 | 0xa9
             ) || is_known_chip_id(modern_id);
             if !known {
                 return Err(Error::invalid(
@@ -853,8 +899,8 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
                     format!("unrecognized legacy system ID {legacy_id:#04x}"),
                 ));
             }
-            let channels = chip_channel_count(modern_id).unwrap_or(0);
-            tchans += channels;
+            let channels = legacy_chip_channel_count(modern_id).unwrap_or(0);
+            initial_tchans += channels;
             song.chips.push(ChipInfo {
                 id: modern_id,
                 channels,
@@ -868,7 +914,7 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
         }
     }
 
-    if tchans > DIV_MAX_CHANS as u16 {
+    if initial_tchans > DIV_MAX_CHANS as u16 {
         return Err(Error::invalid(r.abs_pos(), "too many channels"));
     }
     if song.chips.iter().all(|c| c.id == 0) {
@@ -896,11 +942,16 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
         }
     }
 
-    // System property pointers (32 u32)
-    let mut sys_flags_ptrs = Vec::with_capacity(DIV_MAX_CHIPS);
-    for _ in 0..DIV_MAX_CHIPS {
-        sys_flags_ptrs.push(r.read_u32()?);
+    // System property pointers (32 u32); before version 119 these hold legacy bitflags, not pointers.
+    for i in 0..DIV_MAX_CHIPS {
+        let ptr = r.read_u32()?;
+        if song.version >= 119 && song.chips[i].id != 0 && ptr != 0 {
+            song.chip_flags_ptrs.push(ptr);
+        }
     }
+
+    // Drop unused chip slots now that per-slot volumes/pans/flag ptrs are read.
+    song.chips.retain(|c| c.id != 0);
 
     // Handle compound systems (Genesis, Genesis_EXT, Arcade) - split like Furnace does
     let mut i = 0;
@@ -973,8 +1024,8 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
         }
     }
 
-    let _tchans = song.chips.iter().map(|c| c.channels).sum::<u16>();
-    song.total_channels = _tchans;
+    let tchans = song.chips.iter().map(|c| c.channels).sum::<u16>();
+    song.total_channels = tchans;
 
     song.name = r.read_string()?;
     song.author = r.read_string()?;
@@ -989,9 +1040,7 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
     if song.version >= 37 {
         song.compat_defaults = read_compat_flags_block(r, song.version)?;
     } else {
-        for _ in 0..20 {
-            r.read_u8()?;
-        }
+        r.skip(20)?;
     }
 
     // Pointer arrays
@@ -1013,14 +1062,36 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
     }
 
     // Orders: interleaved per channel (old format)
-    // We store them in a placeholder; real subsongs are parsed at subsong ptrs later
+    let mut sub0 = SubSong {
+        hz,
+        arp_len,
+        pattern_length: pat_len,
+        orders_length: orders_len,
+        highlight_a,
+        highlight_b,
+        speeds: GrooveSpeeds {
+            len: if speed1 == speed2 { 1 } else { 2 },
+            values: {
+                let mut v = [6u8; 16];
+                v[0] = speed1;
+                v[1] = speed2;
+                v
+            },
+        },
+        ..Default::default()
+    };
+
+    sub0.orders.reserve(tchans as usize);
     for _ in 0..tchans {
+        let mut ch_orders = Vec::with_capacity(orders_len as usize);
         for _ in 0..orders_len as usize {
-            r.read_u8()?;
+            ch_orders.push(r.read_u8()?);
         }
+        sub0.orders.push(ch_orders);
     }
 
     // Effect columns per channel
+    sub0.effect_columns.reserve(tchans as usize);
     for _ in 0..tchans {
         let cols = r.read_u8()?;
         if cols < 1 || cols > DIV_MAX_EFFECTS as u8 {
@@ -1029,22 +1100,28 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
                 "invalid effect column count",
             ));
         }
+        sub0.effect_columns.push(cols);
     }
 
     if song.version >= 39 {
         for _ in 0..tchans {
-            let b = r.read_u8()?; // show bytes
-            let _ = b;
+            let b = r.read_u8()?;
+            sub0.chan_show.push((b & 1) != 0);
+            sub0.chan_show_chan_osc.push((b & 2) != 0);
         }
         for _ in 0..tchans {
-            r.read_u8()?;
-        } // collapse
+            sub0.chan_collapse.push(r.read_u8()?);
+        }
         for _ in 0..tchans {
-            r.read_string()?;
-        } // names
+            sub0.chan_name.push(r.read_string()?);
+        }
         for _ in 0..tchans {
-            r.read_string()?;
-        } // short names
+            sub0.chan_short_name.push(r.read_string()?);
+        }
+    }
+
+    if song.version >= 40 {
+        song.comments = r.read_string()?;
     }
 
     if song.version >= 59 {
@@ -1059,10 +1136,15 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
 
     // First song virtual tempo
     if song.version >= 96 {
-        r.read_i16()?;
-        r.read_i16()?;
-    } else {
+        sub0.virtual_tempo_numerator = r.read_i16()? as u16;
+        sub0.virtual_tempo_denominator = r.read_i16()? as u16;
+    } else if song.version >= 70 {
         r.read_u32()?;
+    }
+
+    if song.version >= 96 {
+        sub0.name = r.read_string()?;
+        sub0.notes = r.read_string()?;
     }
 
     // Subsongs metadata (version >= 95)
@@ -1073,6 +1155,10 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
         r.read_u8()?; // reserved
         for _ in 0..num_sub {
             song.subsong_ptrs.push(r.read_u32()?);
+        }
+        if song.version == 95 {
+            sub0.name = r.read_string()?;
+            sub0.notes = r.read_string()?;
         }
     }
 
@@ -1119,15 +1205,16 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
                 "invalid speed pattern length",
             ));
         }
-        for _ in 0..16 {
-            r.read_u8()?;
+        sub0.speeds.len = len;
+        for i in 0..16 {
+            sub0.speeds.values[i] = r.read_u8()?;
         }
         let groove_count = r.read_u8()?;
         for _ in 0..groove_count {
             let glen = r.read_u8()?;
             let mut vals = [0u16; 16];
             for i in 0..16 {
-                vals[i] = r.read_u16()?;
+                vals[i] = r.read_u8()? as u16;
             }
             song.grooves.push(Groove {
                 len: glen,
@@ -1143,6 +1230,7 @@ fn parse_info_old(r: &mut Reader<'_>, song: &mut FurSong, _full_data: &[u8]) -> 
         song.asset_dir_ptrs.push(r.read_u32()?);
     }
 
+    song.subsongs.push(sub0);
     Ok(())
 }
 
@@ -1162,24 +1250,80 @@ fn skip_pointer_list(r: &mut Reader<'_>) -> Result<()> {
     r.skip(count * 4)
 }
 
-fn read_compat_flags_block(_r: &mut Reader<'_>, version: u16) -> Result<CompatFlags> {
-    // Best-effort: Furnace reads these individually; defaults cover most cases.
-    Ok(default_compat_flags(version))
+fn read_compat_flags_block(r: &mut Reader<'_>, version: u16) -> Result<CompatFlags> {
+    let mut c = default_compat_flags(version);
+    c.limit_slides = r.read_u8()? != 0;
+    c.linear_pitch = r.read_u8()?;
+    c.loop_modality = r.read_u8()?;
+    c.proper_noise_layout = r.read_u8()? != 0;
+    c.wave_duty_is_vol = r.read_u8()? != 0;
+    c.reset_macro_on_porta = r.read_u8()? != 0;
+    c.legacy_volume_slides = r.read_u8()? != 0;
+    c.compatible_arpeggio = r.read_u8()? != 0;
+    c.note_off_resets_slides = r.read_u8()? != 0;
+    c.target_resets_slides = r.read_u8()? != 0;
+    c.arp_non_porta = r.read_u8()? != 0;
+    c.alg_macro_behavior = r.read_u8()? != 0;
+    c.broken_shortcut_slides = r.read_u8()? != 0;
+    c.ignore_duplicate_slides = r.read_u8()? != 0;
+    c.stop_porta_on_note_off = r.read_u8()? != 0;
+    c.continuous_vibrato = r.read_u8()? != 0;
+    c.broken_dac_mode = r.read_u8()? != 0;
+    c.one_tick_cut = r.read_u8()? != 0;
+    c.new_ins_triggers_in_porta = r.read_u8()? != 0;
+    c.arp0_reset = r.read_u8()? != 0;
+    Ok(c)
 }
 
 fn read_extended_compat_flags(
-    _r: &mut Reader<'_>,
+    r: &mut Reader<'_>,
     _version: u16,
-    base: CompatFlags,
+    mut base: CompatFlags,
 ) -> Result<CompatFlags> {
+    base.broken_speed_sel = r.read_u8()? != 0;
+    base.no_slides_on_first_tick = r.read_u8()? != 0;
+    base.row_resets_arp_pos = r.read_u8()? != 0;
+    base.ignore_jump_at_end = r.read_u8()? != 0;
+    base.buggy_porta_after_slide = r.read_u8()? != 0;
+    base.gb_ins_affects_envelope = r.read_u8()? != 0;
+    base.shared_ext_stat = r.read_u8()? != 0;
+    base.ignore_dac_mode_outside_intended_channel = r.read_u8()? != 0;
+    base.e1e2_also_take_priority = r.read_u8()? != 0;
+    base.new_sega_pcm = r.read_u8()? != 0;
+    base.fb_porta_pause = r.read_u8()? != 0;
+    base.sn_duty_reset = r.read_u8()? != 0;
+    base.pitch_macro_is_linear = r.read_u8()? != 0;
+    base.pitch_slide_speed = r.read_u8()?;
+    base.old_octave_boundary = r.read_u8()? != 0;
+    base.no_opn2_vol = r.read_u8()? != 0;
+    base.new_volume_scaling = r.read_u8()? != 0;
+    base.vol_macro_linger = r.read_u8()? != 0;
+    base.broken_out_vol = r.read_u8()? != 0;
+    base.e1e2_stop_on_same_note = r.read_u8()? != 0;
+    base.broken_porta_arp = r.read_u8()? != 0;
+    base.sn_no_low_periods = r.read_u8()? != 0;
+    base.delay_behavior = r.read_u8()?;
+    base.jump_treatment = r.read_u8()?;
+    base.disable_sample_macro = r.read_u8()? != 0;
+    base.broken_out_vol2 = r.read_u8()? != 0;
+    base.old_arp_strategy = r.read_u8()? != 0;
+    let _reserved = r.read_u8()?;
     Ok(base)
 }
 
 fn read_late_compat_flags(
-    _r: &mut Reader<'_>,
+    r: &mut Reader<'_>,
     _version: u16,
-    base: CompatFlags,
+    mut base: CompatFlags,
 ) -> Result<CompatFlags> {
+    base.broken_porta_legato = r.read_u8()? != 0;
+    base.broken_fm_off = r.read_u8()? != 0;
+    base.pre_note_no_effect = r.read_u8()? != 0;
+    base.old_dpcm = r.read_u8()? != 0;
+    base.reset_arp_phase_on_new_note = r.read_u8()? != 0;
+    base.ceil_volume_scaling = r.read_u8()? != 0;
+    base.old_always_set_volume = r.read_u8()? != 0;
+    base.old_sample_offset = r.read_u8()? != 0;
     Ok(base)
 }
 
@@ -1189,7 +1333,6 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
     let mut r = Reader::new(_data);
 
     // --- subsongs (SNG2 / SONG) ---
-    song.subsongs.clear();
     for &ptr in &song.subsong_ptrs {
         if ptr == 0 {
             continue;
@@ -1209,7 +1352,7 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
             let virtual_tempo_n = r.read_i16().unwrap_or(150) as u16;
             let virtual_tempo_d = r.read_i16().unwrap_or(150) as u16;
             // speeds: len + 16 u8 values
-            let _speeds_len = r.read_u8().unwrap_or(1);
+            let speeds_len = r.read_u8().unwrap_or(1);
             let mut speeds = [0u8; 16];
             for i in 0..16 {
                 speeds[i] = r.read_u8().unwrap_or(6);
@@ -1217,7 +1360,7 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
             let name = r.read_string().unwrap_or_default();
             let notes = r.read_string().unwrap_or_default();
             // orders per channel, effect columns, etc. (skipped for brevity)
-            let mut sub = SubSong {
+            let sub = SubSong {
                 hz,
                 arp_len,
                 effect_divider,
@@ -1228,37 +1371,57 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
                 virtual_tempo_numerator: virtual_tempo_n,
                 virtual_tempo_denominator: virtual_tempo_d,
                 speeds: GrooveSpeeds {
-                    len: 1,
+                    len: speeds_len,
                     values: speeds,
                 },
                 name,
                 notes,
                 ..Default::default()
             };
-            // fix speeds.len
-            sub.speeds.len = 1;
             song.subsongs.push(sub);
         } else if &magic == b"SONG" {
             // Legacy subsong (SONG)
             let _block_size = r.read_u32()?;
             let _old_time_base = r.read_u8().unwrap_or(0);
-            let _speed1 = r.read_u8().unwrap_or(0);
-            let _speed2 = r.read_u8().unwrap_or(0);
-            let _arp_len = r.read_u8().unwrap_or(1);
-            let _hz = r.read_f32().unwrap_or(60.0);
-            let _pat_len = r.read_i16().unwrap_or(64);
-            let _orders_len = r.read_i16().unwrap_or(1);
-            let _highlight_a = r.read_u8().unwrap_or(4);
-            let _highlight_b = r.read_u8().unwrap_or(16);
-            if song.version >= 96 {
-                let _vt_n = r.read_i16();
-                let _vt_d = r.read_i16();
+            let speed1 = r.read_u8().unwrap_or(6);
+            let speed2 = r.read_u8().unwrap_or(6);
+            let arp_len = r.read_u8().unwrap_or(1);
+            let hz = r.read_f32().unwrap_or(60.0);
+            let pattern_length = r.read_i16().unwrap_or(64) as u16;
+            let orders_length = r.read_i16().unwrap_or(1) as u16;
+            let highlight_a = r.read_u8().unwrap_or(4);
+            let highlight_b = r.read_u8().unwrap_or(16);
+            let (vt_n, vt_d) = if song.version >= 96 {
+                (
+                    r.read_i16().unwrap_or(150) as u16,
+                    r.read_i16().unwrap_or(150) as u16,
+                )
             } else {
                 let _ = r.read_u32();
-            }
-            let _name = r.read_string().unwrap_or_default();
-            let _notes = r.read_string().unwrap_or_default();
-            song.subsongs.push(SubSong::default());
+                (150, 150)
+            };
+            let name = r.read_string().unwrap_or_default();
+            let notes = r.read_string().unwrap_or_default();
+            let mut values = [6u8; 16];
+            values[0] = speed1;
+            values[1] = speed2;
+            song.subsongs.push(SubSong {
+                hz,
+                arp_len,
+                pattern_length,
+                orders_length,
+                highlight_a,
+                highlight_b,
+                virtual_tempo_numerator: vt_n,
+                virtual_tempo_denominator: vt_d,
+                speeds: GrooveSpeeds {
+                    len: if speed1 == speed2 { 1 } else { 2 },
+                    values,
+                },
+                name,
+                notes,
+                ..Default::default()
+            });
         } else {
             song.subsongs.push(SubSong::default());
         }
@@ -1307,6 +1470,11 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
             let name = r.read_string().unwrap_or_default();
             let samples = r.read_i32().unwrap_or(0);
             let center_rate = r.read_i32().unwrap_or(0);
+            let legacy_rate = if &magic == b"SMP2" {
+                r.read_i32().unwrap_or(center_rate)
+            } else {
+                center_rate
+            };
             let depth = if &magic == b"SMP2" {
                 r.read_u8().unwrap_or(0)
             } else {
@@ -1336,7 +1504,7 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
                 name,
                 samples,
                 center_rate,
-                legacy_rate: center_rate,
+                legacy_rate,
                 depth,
                 loop_mode,
                 brr_emphasis,
@@ -1361,8 +1529,9 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
         r.seek(ptr as usize)?;
         let magic = r.read_array::<4>()?;
         if &magic == b"PATN" {
-            let _subs = r.read_u8().unwrap_or(0);
-            let _chan = r.read_u8().unwrap_or(0);
+            let _size = r.read_u32()?;
+            let subsong = r.read_u8().unwrap_or(0);
+            let channel = r.read_u8().unwrap_or(0);
             let index = r.read_i16().unwrap_or(0) as u16;
             let name = r.read_string().unwrap_or_default();
             let _pat_len = song
@@ -1372,21 +1541,24 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
                 .unwrap_or(64);
             // pattern rows are complex; create empty pattern with name
             song.patterns.push(Pattern {
-                subsong: 0,
-                channel: 0,
+                subsong,
+                channel,
                 index,
                 name,
                 rows: Vec::new(),
             });
         } else if &magic == b"PATR" {
-            let _chan = r.read_i16().unwrap_or(0);
+            let _size = r.read_u32()?;
+            let channel = r.read_i16().unwrap_or(0) as u8;
             let index = r.read_i16().unwrap_or(0) as u16;
-            if song.version >= 95 {
-                let _ = r.read_i16();
-            }
+            let subsong = if song.version >= 95 {
+                r.read_i16().unwrap_or(0) as u8
+            } else {
+                0
+            };
             song.patterns.push(Pattern {
-                subsong: 0,
-                channel: 0,
+                subsong,
+                channel,
                 index,
                 name: String::new(),
                 rows: Vec::new(),
@@ -1396,15 +1568,15 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
         }
     }
 
-    // --- chip flags (CFLG) ---
+    // --- chip flags (FLAG / CFLG) ---
     song.chip_flags.clear();
-    for &ptr in &song.chip_flags_ptrs {
+    for (idx, &ptr) in song.chip_flags_ptrs.iter().enumerate() {
         if ptr == 0 {
             continue;
         }
         r.seek(ptr as usize)?;
         let magic = r.read_array::<4>()?;
-        if &magic == b"CFLG" {
+        if &magic == b"FLAG" || &magic == b"CFLG" {
             let _size = r.read_u32()?;
             let config = r.read_string().unwrap_or_default();
             // parse key=value pairs (simplified)
@@ -1413,6 +1585,9 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
                 if let Some((k, v)) = line.split_once('=') {
                     map.insert(k.to_string(), v.to_string());
                 }
+            }
+            if let Some(chip) = song.chips.get_mut(idx) {
+                chip.flags = map.clone();
             }
             song.chip_flags.push(ChipFlags { config: map });
         } else {
@@ -1433,7 +1608,9 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
     }
 
     // --- grooves (GROV) ---
-    song.grooves.clear();
+    if !song.groove_ptrs.is_empty() {
+        song.grooves.clear();
+    }
     for &ptr in &song.groove_ptrs {
         if ptr == 0 {
             continue;
@@ -1483,28 +1660,13 @@ fn resolve_elements(song: &mut FurSong, _data: &[u8]) -> Result<()> {
         }
     }
 
-    // --- instruments (INST / INS2 / FINS / FINB) ---
+    // --- instruments (INST / INS2 / IN2B / FINS / FINB) ---
     song.instruments.clear();
     for &ptr in &song.instrument_ptrs {
         if ptr == 0 {
             continue;
         }
-        r.seek(ptr as usize)?;
-        let magic = r.read_array::<4>()?;
-        let version = song.version;
-        let ins = if &magic == b"INST" || &magic == b"INS2" || &magic == b"IN2B" {
-            // Legacy or feature-based inside .fur: magic + u32 size + payload
-            let size = r.read_u32()? as usize;
-            let payload = r.read_bytes(size)?;
-            crate::instrument::parse_legacy_instrument(payload, ptr as usize, version)?
-        } else if &magic == b"FINS" || &magic == b"FINB" {
-            // Standalone feature instrument inside .fur
-            let remaining = r.remaining();
-            let payload = r.read_bytes(remaining)?;
-            crate::instrument::parse_new_instrument_with_version(payload, ptr as usize, version)?
-        } else {
-            crate::instrument::Instrument::default_instrument()
-        };
+        let ins = crate::instrument::parse_instrument_block(_data, ptr, song.version)?;
         song.instruments.push(ins);
     }
 

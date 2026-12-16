@@ -828,24 +828,24 @@ fn convert_macro_old_adsr_lfo(macro_: &mut Macro) {
     let val = &mut macro_.values;
 
     if ((macro_.open & 2 != 0) || (macro_.open & 4 != 0)) && val[0] >= val[1] {
-        val[0] = val[1] + ((255 + (val[0] - val[1]) * 255) >> 8);
+        val[0] = (val[1] as i64 + ((255 + (val[0] as i64 - val[1] as i64) * 255) >> 8)) as i32;
     }
 
-    let bottom = val[0];
-    let top = val[1];
+    let bottom = val[0] as i64;
+    let top = val[1] as i64;
     let actual_range = (top - bottom).abs();
     let range = actual_range << 8;
     if macro_.open & 2 != 0 {
-        val[2] = (val[2] * range) / 255;
-        val[4] = (val[4] * range) / 255;
-        val[7] = (val[7] * range) / 255;
-        val[8] = (val[8] * range) / 255;
-        val[5] = bottom + (((top - bottom) * val[5]) / 255);
+        val[2] = ((val[2] as i64 * range) / 255) as i32;
+        val[4] = ((val[4] as i64 * range) / 255) as i32;
+        val[7] = ((val[7] as i64 * range) / 255) as i32;
+        val[8] = ((val[8] as i64 * range) / 255) as i32;
+        val[5] = (bottom + (((top - bottom) * val[5] as i64) / 255)) as i32;
     } else if macro_.open & 4 != 0 {
         match val[12] & 3 {
-            0 => val[11] = (actual_range * val[11]) >> 1,
-            1 => val[11] = (actual_range * val[11]) >> 2,
-            2 => val[11] <<= 6,
+            0 => val[11] = ((actual_range * val[11] as i64) >> 1) as i32,
+            1 => val[11] = ((actual_range * val[11] as i64) >> 2) as i32,
+            2 => val[11] = val[11].wrapping_shl(6),
             _ => {}
         }
     }
@@ -1701,6 +1701,10 @@ fn parse_macro_table(
 
     while r.remaining() > 0 {
         let record_start = r.pos();
+        let code = r.read_u8()?;
+        if code == 255 {
+            break;
+        }
         let record_end = record_start
             .checked_add(header_len)
             .ok_or_else(|| Error::invalid(r.abs_pos(), "macro header length overflow"))?;
@@ -1711,10 +1715,6 @@ fn parse_macro_table(
             ));
         }
 
-        let code = r.read_u8()?;
-        if code == 255 {
-            break;
-        }
         let len = r.read_u8()? as usize;
         let loop_point = r.read_u8()? as i32;
         let release_point = r.read_u8()? as i32;
@@ -2103,8 +2103,10 @@ pub(crate) fn parse_instrument_block(
     match &magic {
         b"INST" => {
             let size = r.read_u32()? as usize;
-            let payload = r.read_bytes(size)?;
-            parse_legacy_instrument(payload, r.abs_pos() - size, song_version)
+            let payload_len = if size == 0 { r.remaining() } else { size };
+            let payload_abs = r.abs_pos();
+            let payload = r.read_bytes(payload_len)?;
+            parse_legacy_instrument(payload, payload_abs, song_version)
         }
         b"INS2" | b"IN2B" => {
             let size = r.read_u32()? as usize;

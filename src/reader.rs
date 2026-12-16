@@ -1,13 +1,12 @@
 use crate::error::{Error, Result};
 
 /// Bounds-checked little-endian binary reader.
-///
-/// `base` is the absolute file offset of `data[0]`, and is only used for
-/// producing useful error offsets when reading from a sub-slice (such as a
-/// block payload).
 pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Absolute file offset of `data[0]`, and is only used for
+    /// producing useful error offsets when reading from a sub-slice (such as a
+    /// block payload).
     base: usize,
 }
 

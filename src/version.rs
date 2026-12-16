@@ -418,5 +418,8 @@ pub fn is_compound_system_id(chip_id: u16) -> bool {
 pub fn is_known_legacy_chip_id(chip_id: u8) -> bool {
     chip_id != 0
         && (is_known_chip_id(chip_id as u16)
-            || matches!(chip_id, 0x02 | 0x42 | 0x43 | 0x46 | 0x08 | 0x09 | 0x49))
+            || matches!(
+                chip_id,
+                0x02 | 0x42 | 0x43 | 0x46 | 0x08 | 0x09 | 0x49 | 0xa9
+            ))
 }
