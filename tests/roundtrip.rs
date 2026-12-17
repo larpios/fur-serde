@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use fur_serde::furnace::{parse_fui, parse_fur, FurSong};
+use fur_serde::furnace::{FurSong, parse_fui, parse_fur};
 use fur_serde::writer::{write_fui, write_fur};
 
 fn fixtures(dir: &str, ext: &str) -> Vec<PathBuf> {
@@ -61,7 +61,10 @@ fn check_fur(path: &Path) -> Result<(), String> {
         if ai != bi {
             return Err(format!(
                 "instrument[{i}] mismatch fields=[{}]\n  orig: {}\n  back: {}",
-                match (ai, bi) { (Some(x), Some(y)) => diff_ins(x, y), _ => "presence".into() },
+                match (ai, bi) {
+                    (Some(x), Some(y)) => diff_ins(x, y),
+                    _ => "presence".into(),
+                },
                 ai.map(brief_ins).unwrap_or_else(|| "<none>".into()),
                 bi.map(brief_ins).unwrap_or_else(|| "<none>".into())
             ));
@@ -70,29 +73,55 @@ fn check_fur(path: &Path) -> Result<(), String> {
     Err("unknown mismatch".into())
 }
 
-
-fn diff_ins(a: &fur_serde::instrument::Instrument, b: &fur_serde::instrument::Instrument) -> String {
+fn diff_ins(
+    a: &fur_serde::instrument::Instrument,
+    b: &fur_serde::instrument::Instrument,
+) -> String {
     let mut v = Vec::new();
-    macro_rules! chk { ($f:ident) => { if a.$f != b.$f { v.push(stringify!($f)); } } }
-    chk!(format); chk!(format_version); chk!(embedded_version); chk!(kind); chk!(name);
-    chk!(fm); chk!(operators); chk!(game_boy); chk!(c64); chk!(amiga); chk!(standard);
-    chk!(operator_macros); chk!(opl_drums); chk!(namco163); chk!(fds); chk!(wave_synth);
-    chk!(multipcm); chk!(sound_unit); chk!(es5506); chk!(snes); chk!(x1_010);
-    chk!(nes_sample_map); chk!(esfm); chk!(power_noise); chk!(sid2); chk!(sid3);
-    chk!(klattsch); chk!(sample_refs); chk!(wavetable_refs); chk!(unknown_features);
+    macro_rules! chk {
+        ($f:ident) => {
+            if a.$f != b.$f {
+                v.push(stringify!($f));
+            }
+        };
+    }
+    chk!(format);
+    chk!(format_version);
+    chk!(embedded_version);
+    chk!(kind);
+    chk!(name);
+    chk!(fm);
+    chk!(operators);
+    chk!(game_boy);
+    chk!(c64);
+    chk!(amiga);
+    chk!(standard);
+    chk!(operator_macros);
+    chk!(opl_drums);
+    chk!(namco163);
+    chk!(fds);
+    chk!(wave_synth);
+    chk!(multipcm);
+    chk!(sound_unit);
+    chk!(es5506);
+    chk!(snes);
+    chk!(x1_010);
+    chk!(nes_sample_map);
+    chk!(esfm);
+    chk!(power_noise);
+    chk!(sid2);
+    chk!(sid3);
+    chk!(klattsch);
+    chk!(sample_refs);
+    chk!(wavetable_refs);
+    chk!(unknown_features);
     v.join(",")
 }
 
 fn brief_ins(i: &fur_serde::instrument::Instrument) -> String {
     format!(
         "format={:?} fv={} ev={:?} kind={} name={:?} fm={:?} std={:?}",
-        i.format,
-        i.format_version,
-        i.embedded_version,
-        i.kind,
-        i.name,
-        i.fm,
-        i.standard.macros[1]
+        i.format, i.format_version, i.embedded_version, i.kind, i.name, i.fm, i.standard.macros[1]
     )
 }
 
@@ -149,7 +178,11 @@ fn roundtrip_fur_fixtures() {
             failures.push(format!("{}: {e}", path.display()));
         }
     }
-    assert!(failures.is_empty(), "roundtrip failures:\n{}", failures.join("\n\n"));
+    assert!(
+        failures.is_empty(),
+        "roundtrip failures:\n{}",
+        failures.join("\n\n")
+    );
 }
 
 #[test]
@@ -162,5 +195,9 @@ fn roundtrip_fui_fixtures() {
             failures.push(format!("{}: {e}", path.display()));
         }
     }
-    assert!(failures.is_empty(), "roundtrip failures:\n{}", failures.join("\n\n"));
+    assert!(
+        failures.is_empty(),
+        "roundtrip failures:\n{}",
+        failures.join("\n\n")
+    );
 }

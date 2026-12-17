@@ -4,7 +4,6 @@
 //! feature-based instrument blocks. Re-parsing the output reproduces the
 //! parsed data model.
 
-
 use crate::furnace::*;
 use crate::instrument::*;
 
@@ -173,11 +172,9 @@ pub fn write_fur(song: &FurSong) -> Vec<u8> {
     } else {
         Vec::new()
     };
-    let plan_asset: Vec<PtrEntry> = if song.asset_dirs.is_empty() {
-        vec![PtrEntry::Zero, PtrEntry::Zero, PtrEntry::Zero]
-    } else {
-        vec![PtrEntry::Item(0), PtrEntry::Zero, PtrEntry::Zero]
-    };
+    // Furnace always expects three asset directory blocks (instrument,
+    // wavetable, sample), even when they are empty.
+    let plan_asset: Vec<PtrEntry> = vec![PtrEntry::Item(0), PtrEntry::Item(1), PtrEntry::Item(2)];
 
     info.extend_from_slice(b"INFO");
     w_u32(&mut info, 0); // block size (ignored)
@@ -211,7 +208,11 @@ pub fn write_fur(song: &FurSong) -> Vec<u8> {
     // System volumes
     for i in 0..DIV_MAX_CHIPS {
         let v = if let Some(c) = song.chips.get(i) {
-            let factor = if version < 59 && c.id == 0x06 { 4.0 } else { 1.0 };
+            let factor = if version < 59 && c.id == 0x06 {
+                4.0
+            } else {
+                1.0
+            };
             (c.volume * factor * 64.0).round().clamp(-128.0, 127.0) as i8
         } else {
             0
@@ -411,7 +412,13 @@ pub fn write_fur(song: &FurSong) -> Vec<u8> {
     if version >= 156 {
         for entry in &plan_asset {
             let block = match *entry {
-                PtrEntry::Item(_) => Some(encode_adir_block(&song.asset_dirs)),
+                PtrEntry::Item(k) => {
+                    if k == 0 {
+                        Some(encode_adir_block(&song.asset_dirs))
+                    } else {
+                        Some(encode_adir_block(&[]))
+                    }
+                }
                 PtrEntry::Zero => None,
             };
             push_ptr_block(&mut info, &mut blocks, &mut pending, block);
@@ -466,14 +473,15 @@ fn encode_song_block(s: &SubSong, version: u16) -> Vec<u8> {
 
 fn encode_adir_block(dirs: &[AssetDir]) -> Vec<u8> {
     let mut b = Vec::new();
-    b.extend_from_slice(b"ADI2");
+    // "ADIR" (one-byte entries) is accepted by Furnace 0.6.8.x and newer.
+    b.extend_from_slice(b"ADIR");
     w_u32(&mut b, 0);
     w_u32(&mut b, dirs.len() as u32);
     for d in dirs {
         w_str(&mut b, &d.name);
         w_u16(&mut b, d.entries.len() as u16);
         for &e in &d.entries {
-            w_u16(&mut b, e);
+            w_u8(&mut b, e.min(255) as u8);
         }
     }
     b
@@ -527,36 +535,128 @@ fn encode_sample_block(s: &Sample) -> Vec<u8> {
     w_u8(&mut b, s.flags);
     w_i32(&mut b, s.loop_start);
     w_i32(&mut b, s.loop_end);
+    // render_on: 4 sample types * 32 chips
+    for t in 0..4 {
+        let mut mask = 0u32;
+        for c in 0..32 {
+            if s.render_on[t * 32 + c] {
+                mask |= 1 << c;
+            }
+        }
+        w_u32(&mut b, mask);
+    }
+    // PCM data
+    let need = if s.depth == 8 {
+        (s.samples.max(0) as usize).saturating_mul(1)
+    } else if s.depth == 16 {
+        (s.samples.max(0) as usize).saturating_mul(2)
+    } else {
+        s.data.len()
+    };
+    for i in 0..need {
+        w_u8(&mut b, s.data.get(i).copied().unwrap_or(0));
+    }
     b
 }
 
-fn encode_pattern_block(p: &Pattern, version: u16) -> Vec<u8> {
+fn encode_pattern_block(p: &Pattern, _version: u16) -> Vec<u8> {
     let mut b = Vec::new();
-    if !p.name.is_empty() {
-        b.extend_from_slice(b"PATN");
-        w_u32(&mut b, 0);
-        w_u8(&mut b, p.subsong);
-        w_u8(&mut b, p.channel);
-        w_i16(&mut b, p.index as i16);
-        w_str(&mut b, &p.name);
-    } else {
-        b.extend_from_slice(b"PATR");
-        w_u32(&mut b, 0);
-        w_i16(&mut b, p.channel as i16);
-        w_i16(&mut b, p.index as i16);
-        if version >= 95 {
-            w_i16(&mut b, p.subsong as i16);
+    b.extend_from_slice(b"PATN");
+    w_u32(&mut b, 0);
+    w_u8(&mut b, p.subsong);
+    w_u8(&mut b, p.channel);
+    w_i16(&mut b, p.index as i16);
+    w_str(&mut b, &p.name);
+
+    let mut empty_rows = 0usize;
+    for row in &p.rows {
+        let cell = row.first();
+        let mut mask = 0u8;
+        let mut effect_mask = 0u16;
+
+        if let Some(c) = cell {
+            if c.note >= 0 {
+                mask |= 1;
+            }
+            if c.instrument >= 0 {
+                mask |= 2;
+            }
+            if c.volume >= 0 {
+                mask |= 4;
+            }
+            for (i, &(fx, _val)) in c.effects.iter().enumerate().take(8) {
+                if fx == 0xff {
+                    continue;
+                }
+                if i == 0 {
+                    // First effect uses the two direct mask bits.
+                    mask |= 8 | 16;
+                    effect_mask |= 1;
+                } else if i < 4 {
+                    mask |= 32;
+                    effect_mask |= 1 << (i * 2);
+                } else {
+                    mask |= 64;
+                    effect_mask |= 1 << (i * 2);
+                }
+                effect_mask |= 2 << (i * 2);
+            }
+        }
+
+        if mask == 0 {
+            empty_rows += 1;
+            if empty_rows > 127 {
+                w_u8(&mut b, 128 | (empty_rows as u8 - 2));
+                empty_rows = 0;
+            }
+            continue;
+        }
+
+        if empty_rows > 1 {
+            w_u8(&mut b, 128 | (empty_rows as u8 - 2));
+            empty_rows = 0;
+        } else if empty_rows == 1 {
+            w_u8(&mut b, 0);
+            empty_rows = 0;
+        }
+
+        w_u8(&mut b, mask);
+        if mask & 32 != 0 {
+            w_u8(&mut b, (effect_mask & 0xff) as u8);
+        }
+        if mask & 64 != 0 {
+            w_u8(&mut b, ((effect_mask >> 8) & 0xff) as u8);
+        }
+        if let Some(c) = cell {
+            if mask & 1 != 0 {
+                w_u8(&mut b, c.note.clamp(0, 180) as u8);
+            }
+            if mask & 2 != 0 {
+                w_u8(&mut b, c.instrument.clamp(0, 255) as u8);
+            }
+            if mask & 4 != 0 {
+                w_u8(&mut b, c.volume.clamp(0, 255) as u8);
+            }
+            for i in 0..8 {
+                if effect_mask & (1 << (i * 2)) != 0 {
+                    let fx = c.effects.get(i).map(|p| p.0).unwrap_or(0);
+                    w_u8(&mut b, fx);
+                }
+                if effect_mask & (2 << (i * 2)) != 0 {
+                    let val = c.effects.get(i).map(|p| p.1).unwrap_or(0);
+                    w_u8(&mut b, val);
+                }
+            }
         }
     }
+    w_u8(&mut b, 0xff);
     b
 }
 
 fn encode_instrument_block(ins: &Instrument, song_version: u16) -> Vec<u8> {
     let (magic, payload) = match ins.format {
         InstrumentFormat::Legacy => (b"INST", encode_legacy_payload(ins, song_version)),
-        InstrumentFormat::FeatureBased => {
-            (b"INS2", encode_feature_payload(ins, song_version))
-        }
+        InstrumentFormat::FeatureBased => (b"INS2", encode_feature_payload(ins, song_version)),
     };
     let mut b = Vec::new();
     b.extend_from_slice(magic);
@@ -778,11 +878,7 @@ fn inverse_c64_special_macro(ins: &mut Instrument) {
         .collect();
     let mut pre_ex3 = Macro::new(MACRO_EX3 as u8);
     pre_ex3.open = 0;
-    pre_ex3.values = target_ex4
-        .values
-        .iter()
-        .map(|v| (v & 6) >> 1)
-        .collect();
+    pre_ex3.values = target_ex4.values.iter().map(|v| (v & 6) >> 1).collect();
     let _ = max_len;
     ins.standard.macros[MACRO_EX3] = pre_ex3;
     ins.standard.macros[MACRO_EX4] = pre_ex4;
@@ -1298,9 +1394,7 @@ fn encode_feature_payload(ins: &Instrument, version: u16) -> Vec<u8> {
     w_str(&mut d, &pre.name);
     push_feature(&mut b, b"NA", &d);
 
-    if pre.fm != FmData::default()
-        || pre.operators.iter().any(|o| *o != FmOperator::default())
-    {
+    if pre.fm != FmData::default() || pre.operators.iter().any(|o| *o != FmOperator::default()) {
         let mut d = Vec::new();
         let op_count = pre.fm.operator_count;
         let mut flags = 4u8;
@@ -1331,9 +1425,7 @@ fn encode_feature_payload(ins: &Instrument, version: u16) -> Vec<u8> {
         );
         w_u8(
             &mut d,
-            ((ams2 & 3) << 6)
-                | if op_count == 4 { 0x20 } else { 0 }
-                | (pre.fm.opll_preset & 0x1f),
+            ((ams2 & 3) << 6) | if op_count == 4 { 0x20 } else { 0 } | (pre.fm.opll_preset & 0x1f),
         );
         if version >= 224 {
             w_u8(&mut d, pre.fm.block & 0x0f);
@@ -1404,10 +1496,17 @@ fn encode_feature_payload(ins: &Instrument, version: u16) -> Vec<u8> {
     w_u8(&mut d, ((c.attack & 15) << 4) | (c.decay & 15));
     w_u8(&mut d, ((c.sustain & 15) << 4) | (c.release & 15));
     w_u16(&mut d, c.duty & 0x0fff);
-    w_u16(&mut d, (c.cutoff & 0x0fff) | (((c.resonance & 0x0f) as u16) << 12));
+    w_u16(
+        &mut d,
+        (c.cutoff & 0x0fff) | (((c.resonance & 0x0f) as u16) << 12),
+    );
     if version >= 199 {
         let next = ((c.resonance >> 4) & 0x0f)
-            | if version >= 222 && c.reset_duty { 0x10 } else { 0 };
+            | if version >= 222 && c.reset_duty {
+                0x10
+            } else {
+                0
+            };
         w_u8(&mut d, next);
     }
     push_feature(&mut b, b"64", &d);
@@ -1632,11 +1731,7 @@ fn encode_feature_payload(ins: &Instrument, version: u16) -> Vec<u8> {
         if use_map {
             let start = if version >= 246 { 0 } else { 60 };
             for note in start..180u16 {
-                let entry = pre
-                    .nes_sample_map
-                    .entries
-                    .iter()
-                    .find(|e| e.note == note);
+                let entry = pre.nes_sample_map.entries.iter().find(|e| e.note == note);
                 w_u8(&mut d, entry.map(|e| e.pitch).unwrap_or(0));
                 w_u8(&mut d, entry.map(|e| e.delta).unwrap_or(0));
             }

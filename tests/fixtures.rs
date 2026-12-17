@@ -29,7 +29,11 @@ fn parse_all_fur_fixtures() {
             failures.push(format!("{}: {err}", path.display()));
         }
     }
-    assert!(failures.is_empty(), "failed .fur fixtures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "failed .fur fixtures:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -43,7 +47,11 @@ fn parse_all_fur_subdir_fixtures() {
             failures.push(format!("{}: {err}", path.display()));
         }
     }
-    assert!(failures.is_empty(), "failed .fur fixtures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "failed .fur fixtures:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -57,5 +65,9 @@ fn parse_all_fui_fixtures() {
             failures.push(format!("{}: {err}", path.display()));
         }
     }
-    assert!(failures.is_empty(), "failed .fui fixtures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "failed .fui fixtures:\n{}",
+        failures.join("\n")
+    );
 }
